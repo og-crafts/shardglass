@@ -22,7 +22,7 @@ export function Editor(p: EditorProps) {
     }
     const ext: Extension[] = [
       Prec.highest(keymap.of([{ key: 'Mod-Enter', run: (v) => { latest.current.onRun?.(v.state.selection.main.head); return !!latest.current.onRun } }])),
-      lineNumbers(), history(), drawSelection(), bracketMatching(), closeBrackets(), search(), highlightActiveLine(), EditorView.lineWrapping, colours,
+      lineNumbers(), history(), drawSelection(), bracketMatching(), closeBrackets(), search(), highlightActiveLine(), ...(p.onChange ? [EditorView.lineWrapping] : []), colours,
       keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap, ...(p.onChange ? [indentWithTab] : [])]),
       EditorView.contentAttributes.of({ 'aria-label': p.label }), EditorState.readOnly.of(!p.onChange),
       EditorView.updateListener.of((u) => { if (u.docChanged) latest.current.onChange?.(u.state.doc.toString()); if (u.selectionSet) latest.current.onCursor?.(u.state.selection.main.head) }),
