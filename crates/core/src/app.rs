@@ -17,20 +17,23 @@ pub struct App {
     /// How long a change waits for the person.
     pub patience: Duration,
     problems: Vec<String>,
+    /// Held while a cluster’s address and secret change together.
+    pair: RwLock<()>,
+    frozen: bool,
 }
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
 
 impl App {
     pub fn new(dir: PathBuf, secrets: Arc<dyn Secrets>) -> Arc<Self> {
-        let mut problems = vec![];
+        let (mut problems, mut frozen) = (vec![], false);
         let mut keep = |file: &str, e: String| {
             // never save over a file that couldn't be read
-            let _ = std::fs::copy(dir.join(file), dir.join(format!("{file}.unreadable-{}", now()))); problems.push(e)
+            frozen |= std::fs::copy(dir.join(file), dir.join(format!("{file}.unreadable-{}", now()))).is_err(); problems.push(e)
         };
         let clusters = load(&dir, "clusters.json").unwrap_or_else(|e| { keep("clusters.json", e); vec![] });
         let settings = load(&dir, "settings.json").unwrap_or_else(|e| { keep("settings.json", e); Settings::default() });
         Arc::new(Self { dir, clusters: RwLock::new(clusters), settings: RwLock::new(settings), secrets, http: Default::default(), waiting: Default::default(), activity: Default::default(),
-            events: broadcast::channel(256).0, mcp: Default::default(), chats: Default::default(), patience: Duration::from_secs(300), problems })
+            events: broadcast::channel(256).0, mcp: Default::default(), chats: Default::default(), patience: Duration::from_secs(300), problems, pair: Default::default(), frozen })
     }
     pub fn clusters(&self) -> Vec<Cluster> { self.clusters.read().unwrap().clone() }
     pub fn cluster(&self, id: &str) -> Result<Cluster, String> { self.clusters().into_iter().find(|c| c.id == id).ok_or("That cluster isn’t in the list any more.".into()) }
@@ -40,11 +43,22 @@ impl App {
         let mut a = self.activity.lock().unwrap(); a.push_front(v); a.truncate(500); drop(a);
         self.emit(json!({ "event": "activity" }));
     }
-    fn secret(&self, id: &str) -> Secret { self.secrets.get(&format!("cluster:{id}")).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() }
+    fn secret(&self, c: &Cluster) -> Result<Secret, String> {
+        match self.secrets.get(&format!("cluster:{}", c.id)) {
+            Ok(s) => Ok(s.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()),
+            Err(_) if c.auth == "none" => Ok(Secret::default()),
+            Err(e) => Err(e),
+        }
+    }
 
     pub(crate) async fn raw(&self, c: &Cluster, m: &str, p: &str, body: Option<&str>) -> Result<Answer, String> {
-        let s = self.secret(&c.id);
-        let http = { let mut h = self.http.lock().unwrap(); match h.get(&c.id) { Some(x) => x.clone(), None => { let x = transport::client(c, &s)?; h.insert(c.id.clone(), x.clone()); x } } };
+        let (s, http) = {
+            let _p = self.pair.read().unwrap();
+            let n = self.cluster(&c.id)?;
+            // never a new password to an old address
+            if (&n.url, &n.auth, &n.username, n.insecure, &n.proxy, &n.ca_pem) != (&c.url, &c.auth, &c.username, c.insecure, &c.proxy, &c.ca_pem) { return Err("The cluster’s settings changed meanwhile. Try again.".into()); }
+            let s = self.secret(c)?;
+            let mut h = self.http.lock().unwrap(); let http = match h.get(&c.id) { Some(x) => x.clone(), None => { let x = transport::client(c, &s)?; h.insert(c.id.clone(), x.clone()); x } }; drop(h); (s, http) };
         transport::send(&http, c, &s, m, p, body).await
     }
 
@@ -93,10 +107,12 @@ impl App {
     }
 
     fn save_clusters(&self, f: impl FnOnce(&mut Vec<Cluster>) -> Result<(), String>) -> Result<(), String> {
+        if self.frozen { return Err("The saved clusters couldn’t be read or backed up, so nothing is saved over them.".into()); }
         let mut w = self.clusters.write().unwrap(); let mut next = w.clone(); f(&mut next)?;
         save(&self.dir, "clusters.json", &next)?; *w = next; Ok(())
     }
     pub(crate) fn save_settings(&self, f: impl FnOnce(&mut Settings)) -> Result<(), String> {
+        if self.frozen { return Err("The saved settings couldn’t be read or backed up, so nothing is saved over them.".into()); }
         let mut w = self.settings.write().unwrap(); let mut next = w.clone(); f(&mut next);
         save(&self.dir, "settings.json", &next)?; *w = next; Ok(())
     }
@@ -117,13 +133,20 @@ impl App {
         // connection checks turned off, or a proxy added, could expose it too
         let weaker = old.as_ref().is_some_and(|o| (c.insecure && !o.insecure) || c.proxy != o.proxy || c.ca_pem != o.ca_pem);
         let key = format!("cluster:{}", c.id);
-        let has = self.secrets.get(&key).is_some();
+        let has = match self.secrets.get(&key) { Ok(s) => s.is_some(), Err(_) => c.auth != "none" || old.as_ref().is_some_and(|o| o.auth != "none") };
         if (moved || weaker) && given.is_none() && has { return Err("Enter the password or key again: the server, proxy or certificate settings changed.".into()); }
         transport::client(&c, given.as_ref().unwrap_or(&Secret::default()))?;
+        let _p = self.pair.write().unwrap();
+        let before = if given.is_some() { self.secrets.get(&key).ok().flatten() } else { None };
+        let replaced = given.is_some();
         let mut stored = None;
         if let Some(s) = given { stored = Some(self.secrets.set(&key, &serde_json::to_string(&s).unwrap())?); }
+        let saved = self.save_clusters(|l| { match l.iter_mut().find(|o| o.id == c.id) { Some(o) => *o = c.clone(), None => l.push(c.clone()) } Ok(()) });
         self.http.lock().unwrap().remove(&c.id);
-        self.save_clusters(|l| { match l.iter_mut().find(|o| o.id == c.id) { Some(o) => *o = c.clone(), None => l.push(c.clone()) } Ok(()) })?;
+        if let Err(e) = saved {
+            if replaced { match before { Some(b) => { let _ = self.secrets.set(&key, &b); } None => self.secrets.remove(&key) } }
+            return Err(e);
+        }
         Ok(json!({ "cluster": c, "secretKept": stored }))
     }
 
@@ -154,7 +177,7 @@ impl App {
             "clusters.test" => {
                 let (c, s): (Cluster, Option<Secret>) = (arg(&a, "cluster")?, arg(&a, "secret")?);
                 // without a typed secret, only an unchanged saved cluster may be tested with its stored one
-                let s = match s { Some(s) => s, None => match self.cluster(&c.id) { Ok(o) if o.url == c.url && o.insecure == c.insecure && o.proxy == c.proxy && o.ca_pem == c.ca_pem => self.secret(&c.id), _ => Secret::default() } };
+                let s = match s { Some(s) => s, None => match self.cluster(&c.id) { Ok(o) if o.url == c.url && o.insecure == c.insecure && o.proxy == c.proxy && o.ca_pem == c.ca_pem => self.secret(&c)?, _ => Secret::default() } };
                 let r = transport::send(&transport::client(&c, &s)?, &c, &s, "GET", "/", None).await?;
                 if r.status == 401 || r.status == 403 { return Err(format!("The cluster answered {}: the sign-in wasn’t accepted.", r.status)); }
                 let v: Value = serde_json::from_str(&r.body).map_err(|_| format!("The address answered {} but not as Elasticsearch or OpenSearch.", r.status))?;

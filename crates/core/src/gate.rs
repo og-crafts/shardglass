@@ -8,7 +8,7 @@ pub enum Class { Read, Write, Admin, Destructive, Unknown }
 
 /// Path segments after decoding. Refuses everything that a server or proxy could read differently from us.
 pub fn segments(path: &str) -> Result<Vec<String>, String> {
-    if path.contains("://") || path.starts_with("//") { return Err("Use a path, not a full address.".into()); }
+    if path.split('?').next().unwrap_or("").contains("://") || path.starts_with("//") { return Err("Use a path, not a full address.".into()); }
     let p = path.split('?').next().unwrap_or("");
     if path.contains('#') || path.contains('\\') || path.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("The path has characters that can’t be sent.".into());
@@ -16,8 +16,11 @@ pub fn segments(path: &str) -> Result<Vec<String>, String> {
     let p = p.strip_prefix('/').unwrap_or(p);
     let p = p.strip_suffix('/').unwrap_or(p);
     if p.is_empty() { return Ok(vec![]); }
-    p.split('/').map(|raw| {
+    let raws: Vec<&str> = p.split('/').collect();
+    raws.iter().enumerate().map(|(n, raw)| {
         let s = decode(raw)?;
+        // document ids are often addresses
+        if n == 2 && ["_doc", "_create", "_update", "_source"].contains(&raws[1]) && !s.is_empty() && !s.contains("..") && s != "." && !s.chars().any(|c| c.is_control() || c == '\\') { return Ok(s); }
         if s.is_empty() || s == "." || s == ".." { return Err("The path has an empty or relative part.".into()); }
         if s.chars().any(|c| c.is_control() || c == '\\' || c == '%') || s.contains('/') && !s.starts_with('<') {
             return Err("The path has an encoded character that isn’t allowed.".into());
@@ -72,27 +75,28 @@ pub fn classify(method: &str, path: &str, body: &str) -> Result<Class, String> {
             | "_validate" | "_analyze" | "_search_shards" | "_render" | "_terms_enum" => if gp { Read } else { Unknown },
         "_async_search" => if gp { Read } else if del { Write } else { Unknown },
         "_pit" => if post { Read } else if del { Write } else { Unknown },
-        "_query" => if (post && (rest.is_empty() || sub == "async")) || get { Read } else if del { Write } else { Unknown },
+        "_query" => if last == "stop" { if post { Write } else { Unknown } } else if (post && (rest.is_empty() || sub == "async")) || get { Read } else if del { Write } else { Unknown },
         "_sql" => if gp && (rest.is_empty() || sub == "translate" || sub == "async") && sql_reads(body, sub) { Read }
             else if post && sub == "close" { Write } else { Unknown },
         "_cat" | "_resolve" => if get { Read } else { Unknown },
         "_doc" | "_create" | "_update" | "_source" => match () {
             _ if get && (api == "_doc" || api == "_source") => Read,
             _ if del && api == "_doc" => Destructive,
-            _ if (post || put) && api != "_source" => Write,
+            _ if (post || put) && api != "_source" => if api == "_update" && body.contains("script") { Destructive } else { Write },
             _ => Unknown,
         },
-        "_bulk" => if post || put { if bulk_deletes(body) { Destructive } else { Write } } else { Unknown },
+        "_bulk" => if post || put { if bulk_deletes(body) || body.contains("\"script\"") { Destructive } else { Write } } else { Unknown },
         "_update_by_query" | "_delete_by_query" | "_reindex" => if post {
             if api == "_reindex" && last != "_rethrottle" { Admin } else { Destructive } } else { Unknown },
         "_refresh" | "_flush" => if gp { Write } else { Unknown },
         "_cache" => if post && sub == "clear" { Write } else { Unknown },
         "_forcemerge" | "_open" | "_rollover" | "_shrink" | "_split" | "_clone" | "_block" | "_unfreeze" => if post || put { Admin } else { Unknown },
         "_close" => if post { Destructive } else { Unknown },
+        "_aliases" if post && body.contains("remove_index") => Destructive,
         "_mapping" | "_mappings" | "_settings" | "_alias" | "_aliases" => if get { Read } else if put || post || del { Admin } else { Unknown },
         "_stats" | "_segments" | "_recovery" | "_shard_stores" => if get { Read } else { Unknown },
         "_index_template" | "_component_template" | "_template" | "_ilm" | "_slm" | "_ingest" | "_data_stream" | "_scripts" | "_enrich"
-            => if get || (post && rest.iter().any(|r| r.starts_with("_simulate"))) { Read }
+            => if get || (post && simulates(api, rest)) { Read }
                else if del { Destructive } else if put || post { Admin } else { Unknown },
         "_snapshot" => if get { Read } else if del { Destructive }
             else if post && (last == "_restore" || last == "_cleanup") { Destructive }
@@ -114,11 +118,26 @@ pub fn classify(method: &str, path: &str, body: &str) -> Result<Class, String> {
             _ => Unknown,
         },
         "_plugins" | "_opendistro" => match sub {
-            "_ppl" | "_sql" if post && (rest.len() == 1 || last == "_explain") && sql_reads(body, "plugin") => Read,
+            "_ppl" | "_sql" if post && (rest.len() == 1 || last == "_explain") && sql_reads(body, sub) => Read,
             "_ism" => if get { Read } else if post && rest.get(1) == Some(&"explain") { Read } else if del { Destructive } else if put || post { Admin } else { Unknown },
             _ => Unknown,
         },
         _ => Unknown,
+    })
+}
+
+fn simulates(api: &str, rest: &[&str]) -> bool {
+    match (api, rest) {
+        ("_index_template", ["_simulate"] | ["_simulate", _] | ["_simulate_index", _]) | ("_ingest", ["_simulate"] | ["pipeline", "_simulate"] | ["pipeline", _, "_simulate"]) => true,
+        _ => false,
+    }
+}
+
+/// PPL has commands that train models or write; only plain ones count as reading. A | inside text is refused too.
+pub fn ppl_reads(q: &str) -> bool {
+    q.split('|').enumerate().all(|(n, s)| {
+        let w = s.trim().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_lowercase();
+        if n == 0 { ["source", "search", "describe", "show"].contains(&w.as_str()) } else { ["where", "fields", "stats", "sort", "head", "eval", "dedup", "rename", "top", "rare"].contains(&w.as_str()) }
     })
 }
 
@@ -129,9 +148,10 @@ fn sql_reads(body: &str, sub: &str) -> bool {
     let Some(o) = v.as_object() else { return false };
     let Some(q) = o.get("query").and_then(|q| q.as_str()) else { return o.contains_key("cursor") };
     let q = q.trim().trim_end_matches(';').trim_start();
+    if sub == "_ppl" { return ppl_reads(q); }
     if q.contains(';') || q.contains("/*") || q.contains("--") { return false; }
     let w = q.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_ascii_lowercase();
-    ["select", "show", "describe", "desc", "explain", "source", "search", "with"].contains(&w.as_str())
+    ["select", "show", "describe", "desc", "explain", "with"].contains(&w.as_str())
 }
 
 fn bulk_deletes(body: &str) -> bool {
@@ -198,6 +218,15 @@ mod tests {
         let sql = |q: &str| classify("POST", "/_plugins/_sql", &serde_json::json!({ "query": q }).to_string()).unwrap();
         assert_eq!(sql("SELECT * FROM a"), Read);
         for q in ["DELETE FROM a", "select 1; delete from a", "/* x */ delete from a", ""] { assert_eq!(sql(q), Unknown, "{q}"); }
+    }
+    #[test] fn writes_in_disguise() {
+        assert_eq!(classify("POST", "/_scripts/_simulate_x", "{}").unwrap(), Admin);
+        assert_eq!(classify("POST", "/_aliases", r#"{"actions":[{"remove_index":{"index":"a"}}]}"#).unwrap(), Destructive);
+        assert_eq!(classify("POST", "/a/_update/1", r#"{"script":"ctx.op='delete'"}"#).unwrap(), Destructive);
+        assert_eq!(c("POST", "/_query/async/x/stop"), Write);
+        let ppl = |q: &str| classify("POST", "/_plugins/_ppl", &serde_json::json!({ "query": q }).to_string()).unwrap();
+        assert_eq!(ppl("source=a | head 1"), Read); assert_eq!(ppl("source=a | ml action='train'"), Unknown);
+        assert_eq!(c("GET", "/a/_doc/http:%2F%2Fx%2Fy%25"), Read); assert!(segments("/a/_doc/..%2Fx").is_err()); assert!(segments("/_search?q=http://x").is_ok());
     }
     #[test] fn odd_paths_are_refused() {
         for p in ["http://x/_search", "//x/y", "/a/../b", "/a/%2e%2e/b", "/a%2fb", "/a%252fb", "/a\\b", "/a#b", "/a b", "/a%0ab", "/a//b", "/a%zz"] {

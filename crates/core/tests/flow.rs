@@ -27,7 +27,9 @@ async fn server(answer: impl Fn(&str, &str) -> (u16, Value) + Send + Sync + 'sta
     (at, seen)
 }
 fn es(line: &str, _b: &str) -> (u16, Value) {
-    if line.contains("_search") { (200, json!({"took":1,"hits":{"total":{"value":1},"hits":[{"_index":"logs-1","_id":"1","_source":{"email":"PLANT@x","city":"Pune"}}]}})) }
+    if line.contains("_resolve") { (200, json!({"indices":[{"name":"logs-1"}],"aliases":[],"data_streams":[]})) }
+    else if line.contains("_mapping") { (200, json!({"logs-1":{"mappings":{"properties":{"email":{"type":"keyword"},"city":{"type":"keyword"}}}}})) }
+    else if line.contains("_search") { (200, json!({"took":1,"hits":{"total":{"value":1},"hits":[{"_index":"logs-1","_id":"1","_source":{"email":"PLANT@x","city":"Pune"}}]}})) }
     else if line.contains("/_doc/") && line.starts_with("GET") { (200, json!({"_index":"logs-1","_id":"1","_seq_no":4,"_primary_term":1,"_source":{"email":"PLANT@x","city":"Pune"}})) }
     else if line.contains("_update") { (200, json!({"result":"updated","_id":"1"})) }
     else { (200, json!({"version":{"number":"9.2.0"},"cluster_name":"t"})) }
@@ -52,7 +54,7 @@ async fn pending(a: &Arc<App>) -> Value { for _ in 0..100 { let l = a.call("appr
     let (_, t) = tool(&a, "search", json!({"cluster":"c","index":"logs-1","body":{"size":9999}})).await;
     assert!(t.contains("Pune") && !t.contains("PLANT"), "{t}"); assert!(seen.lock().unwrap().last().unwrap().1.contains("\"size\":50"));
     for (i, b) in [("secret", json!({})), ("*", json!({})), ("logs-1", json!({"query":{"term":{"email":"x"}}})), ("logs-1", json!({"query":{"terms":{"a":{"index":"secret","id":"1","path":"p"}}}})), ("logs-1", json!({"pit":{"id":"x"}}))] {
-        let n = seen.lock().unwrap().len(); assert!(tool(&a, "search", json!({"cluster":"c","index":i,"body":b})).await.0); assert_eq!(n, seen.lock().unwrap().len(), "nothing sent");
+        let n = seen.lock().unwrap().iter().filter(|s| s.0.contains("_search")).count(); assert!(tool(&a, "search", json!({"cluster":"c","index":i,"body":b})).await.0); assert_eq!(n, seen.lock().unwrap().iter().filter(|s| s.0.contains("_search")).count(), "nothing searched");
     }
     assert!(tool(&a, "run_esql", json!({"cluster":"c","query":"FROM secret"})).await.0);
     assert!(tool(&a, "delete_document", json!({"cluster":"c","index":"logs-1","id":"1","seq_no":1,"primary_term":1})).await.0);

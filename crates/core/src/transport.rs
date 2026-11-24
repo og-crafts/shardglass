@@ -26,7 +26,7 @@ pub fn client(c: &Cluster, s: &Secret) -> Result<reqwest::Client, String> {
     // No redirects: credentials go only to the address the person typed.
     let mut b = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(c.timeout_s.clamp(1, 600)))
         .connect_timeout(Duration::from_secs(10)).danger_accept_invalid_certs(c.insecure).user_agent(concat!("Shardglass/", env!("CARGO_PKG_VERSION")));
-    b = if c.proxy.trim().is_empty() { b.no_proxy() } else { b.proxy(reqwest::Proxy::all(c.proxy.trim()).map_err(|_| "The proxy address isn’t valid.".to_string())?) };
+    b = if c.proxy.trim().is_empty() { b.no_proxy() } else { b.proxy(check_url(&c.proxy).map_err(|e| format!("Proxy: {e}")).and_then(|_| reqwest::Proxy::all(c.proxy.trim()).map_err(|_| "The proxy address isn’t valid.".to_string()))?) };
     if !c.ca_pem.trim().is_empty() { for x in reqwest::Certificate::from_pem_bundle(c.ca_pem.as_bytes()).map_err(|_| "The CA certificate couldn’t be read.".to_string())? { b = b.add_root_certificate(x); } }
     if !s.client_cert.is_empty() { b = b.identity(reqwest::Identity::from_pem(format!("{}\n{}", s.client_cert, s.client_key).as_bytes()).map_err(|_| "The client certificate or key couldn’t be read.".to_string())?); }
     b.build().map_err(|e| describe(&e))
@@ -45,7 +45,7 @@ pub async fn send(http: &reqwest::Client, c: &Cluster, s: &Secret, method: &str,
         _ => r,
     };
     if let Some(b) = body.filter(|b| !b.trim().is_empty()) {
-        let nd = ["_bulk", "_msearch"].iter().any(|x| path.split('?').next().unwrap_or("").ends_with(x));
+        let nd = ["_bulk", "_msearch", "_msearch/template"].iter().any(|x| path.split('?').next().unwrap_or("").ends_with(x));
         let mut text = b.to_string(); if nd && !text.ends_with('\n') { text.push('\n') }
         r = r.header("content-type", if nd { "application/x-ndjson" } else { "application/json" }).body(text);
     }

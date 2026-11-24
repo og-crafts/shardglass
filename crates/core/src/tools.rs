@@ -3,7 +3,6 @@ use crate::{app::App, diagnose, gate, privacy, store::{Access, Cluster, Env}};
 use serde_json::{json, Map, Value};
 
 const MAX_TEXT: usize = 60_000;
-const SEARCH_KEYS: &[&str] = &["query", "aggs", "aggregations", "sort", "_source", "fields", "docvalue_fields", "size", "from", "track_total_hits", "highlight", "collapse", "knn", "post_filter", "min_score", "script_fields", "runtime_mappings"];
 
 fn tool(name: &str, about: &str, props: Value, required: &[&str]) -> Value {
     let mut p = Map::new();
@@ -73,7 +72,7 @@ impl App {
         let c = match found.len() { 1 => found.into_iter().next().unwrap(), 0 => return Err(format!("AI isn’t allowed on a cluster called “{want}”.")), _ => return Err(format!("Several clusters are called “{want}”. Rename one.")) };
         let (allow, mask, share) = (&c.ai.allow, &c.ai.mask, c.ai.share_values);
         let index = |k: &str| -> Result<String, String> { let i = text(a, k)?; gate::index_allowed(i, allow)?; Ok(encode(i).replace("%2A", "*").replace("%2C", ",")) };
-        let shown = |mut v: Value| { privacy::hide_fields(&mut v, mask); if share { v } else { privacy::shapes_only(&v) } };
+        let shown = |mut v: Value, mask: &[String]| { privacy::hide_fields(&mut v, mask); if share { v } else { privacy::shapes_only(&v) } };
 
         match name {
             "cluster_health" => {
@@ -90,8 +89,8 @@ impl App {
                 // mapping metadata can hold default values; names and types are what is asked for
                 let v = self.ai_get(&c, "GET", &format!("/{i}"), None).await?;
                 Ok(Value::Object(v.as_object().into_iter().flatten().filter(|(n, _)| allow.is_empty() || gate::index_allowed(n, allow).is_ok()).map(|(n, x)| (n.clone(), json!({
-                    "mappings": x["mappings"], "shards": x["settings"]["index"]["number_of_shards"], "replicas": x["settings"]["index"]["number_of_replicas"],
-                    "refresh": x["settings"]["index"]["refresh_interval"], "analysis": x["settings"]["index"]["analysis"] }))).collect()))
+                    "fields": privacy::field_types(&x["mappings"]["properties"]), "runtimeFields": x["mappings"]["runtime"].as_object().map(|r| r.keys().cloned().collect::<Vec<_>>()),
+                    "shards": x["settings"]["index"]["number_of_shards"], "replicas": x["settings"]["index"]["number_of_replicas"], "refresh": x["settings"]["index"]["refresh_interval"] }))).collect()))
             }
             "explain_allocation" => {
                 one(text(a, "index")?, allow)?;
@@ -100,27 +99,32 @@ impl App {
             }
             "search" => {
                 let i = index("index")?; let mut b = obj(a, "body")?;
-                if let Some(k) = b.as_object().unwrap().keys().find(|k| !SEARCH_KEYS.contains(&k.as_str())) { return Err(format!("“{k}” isn’t offered in a search here.")); }
-                privacy::check_search(&b, mask)?; privacy::check_lookups(&b, allow)?;
+                let mask = &self.masks_for(&c, &i).await?;
+                privacy::Rules { masks: mask, share }.search(&b)?;
+                self.resolves_inside(&c, &i).await?;
                 let size = b.get("size").and_then(Value::as_i64).unwrap_or(10).clamp(0, 50);
                 b["size"] = json!(size); b["timeout"] = json!("15s");
-                self.ai_get(&c, "POST", &format!("/{i}/_search"), Some(b.to_string())).await.map(shown)
+                self.ai_get(&c, "POST", &format!("/{i}/_search"), Some(b.to_string())).await.map(|v| shown(v, mask))
             }
             "validate_query" => {
                 let i = index("index")?; let b = json!({ "query": obj(a, "query")? });
-                privacy::check_search(&b, mask)?; privacy::check_lookups(&b, allow)?;
+                privacy::Rules { masks: &self.masks_for(&c, &i).await?, share }.query(&b["query"])?; self.resolves_inside(&c, &i).await?;
                 let v = self.ai_get(&c, "POST", &format!("/{i}/_validate/query?explain={share}"), Some(b.to_string())).await?;
                 Ok(if share { v } else { json!({ "valid": v["valid"] }) })
             }
             "run_esql" => {
                 if !allow.is_empty() || !mask.is_empty() { return Err("This cluster limits indices or hides fields, so only search is offered.".into()); }
+                // results can carry values as column names
+                if !share { return Err("This cluster doesn’t share document values, so only search is offered.".into()); }
                 let root = self.ai_get(&c, "GET", "/", None).await?;
                 let (p, b) = if root["version"]["distribution"] == "opensearch" { ("/_plugins/_ppl", json!({ "query": text(a, "query")? })) } else { ("/_query", json!({ "query": text(a, "query")? })) };
-                self.ai_get(&c, "POST", p, Some(b.to_string())).await.map(shown)
+                self.ai_get(&c, "POST", p, Some(b.to_string())).await
             }
             "get_document" => {
                 one(text(a, "index")?, allow)?;
+                let i = encode(text(a, "index")?); self.resolves_inside(&c, &i).await?; let mask = &self.masks_for(&c, &i).await?;
                 let mut v = self.ai_get(&c, "GET", &format!("/{}/_doc/{}", encode(text(a, "index")?), encode_id(text(a, "id")?)?), None).await?;
+                if !v.is_object() { return Err("The cluster’s answer wasn’t a document.".into()); }
                 privacy::hide_fields(&mut v, mask);
                 if !share { v["_source"] = privacy::shapes_only(&json!({ "hits": { "hits": [{ "_source": v["_source"] }] } }))["hits"]["hits"][0]["_source"].clone(); if let Some(o) = v.as_object_mut() { o.remove("fields"); } }
                 Ok(v)
@@ -151,6 +155,7 @@ impl App {
                 };
                 let body = if b.is_null() { String::new() } else { b.to_string() };
                 if gate::classify(m, &p, &body)? == gate::Class::Unknown { return Err("That change isn’t recognised, so it was refused.".into()); }
+                if matches!(name, "create_document" | "update_document" | "delete_document") { self.resolves_inside(&c, &encode(text(a, "index")?)).await?; }
                 self.approve(who, &c, m, &p, &body).await?;
                 let r = self.raw(&c, m, &p, Some(&body)).await?;
                 if r.status >= 400 { return Err(privacy::error_text(r.status, &r.body, share)); }
@@ -170,15 +175,32 @@ impl App {
         serde_json::from_str(&r.body).map_err(|_| "The cluster’s answer wasn’t JSON.".into())
     }
 
+    async fn masks_for(&self, c: &Cluster, index: &str) -> Result<Vec<String>, String> {
+        if c.ai.mask.is_empty() { return Ok(vec![]); }
+        Ok(privacy::all_masks(&self.ai_get(c, "GET", &format!("/{index}/_mapping"), None).await?, &c.ai.mask))
+    }
+    /// An alias inside the list may point at an index outside it.
+    async fn resolves_inside(&self, c: &Cluster, index: &str) -> Result<(), String> {
+        let allow = &c.ai.allow;
+        if allow.is_empty() { return Ok(()); }
+        let v = self.ai_get(c, "GET", &format!("/_resolve/index/{index}"), None).await?;
+        let ok = |n: &Value| n.as_str().is_some_and(|n| gate::index_allowed(n, allow).is_ok());
+        let fine = v["indices"].as_array().is_some_and(|a| a.iter().all(|i| ok(&i["name"])))
+            && v["data_streams"].as_array().into_iter().flatten().all(|d| ok(&d["name"]))
+            && v["aliases"].as_array().into_iter().flatten().all(|x| match &x["indices"] { Value::Array(a) => a.iter().all(ok), one => ok(one) });
+        if fine { Ok(()) } else { Err("That name leads to an index outside the ones AI may use.".into()) }
+    }
+
     pub async fn diagnose(&self, c: &Cluster, allow: Option<&[String]>) -> Result<Value, String> {
         let get = |p: &'static str| async move {
             let r = self.raw(c, "GET", p, None).await?;
             if r.status >= 400 { return Err(format!("{} answered {}", p.split('?').next().unwrap_or(p), r.status)) }
             serde_json::from_str::<Value>(&r.body).map_err(|_| format!("{p}: not JSON"))
         };
-        let (h, n, i) = tokio::join!(get("/_cluster/health"), get("/_nodes/stats/jvm,fs,thread_pool,breaker"), get("/_cat/indices?format=json&bytes=b&expand_wildcards=open"));
-        let mut skipped: Vec<String> = [&h, &n, &i].iter().filter_map(|r| r.as_ref().err().cloned()).collect();
-        let (h, n, i) = (h.unwrap_or(Value::Null), n.unwrap_or(json!({})), i.unwrap_or(json!([])));
+        let (h, n, vs, i) = tokio::join!(get("/_cluster/health"), get("/_nodes/stats/jvm,fs,thread_pool,breaker"), get("/_nodes/http?filter_path=nodes.*.version"), get("/_cat/indices?format=json&bytes=b&expand_wildcards=open"));
+        let mut skipped: Vec<String> = [&h, &n, &vs, &i].iter().filter_map(|r| r.as_ref().err().cloned()).collect();
+        let (h, mut n, i) = (h.unwrap_or(Value::Null), n.unwrap_or(json!({})), i.unwrap_or(json!([])));
+        if let Ok(vs) = vs { for (id, x) in vs["nodes"].as_object().into_iter().flatten() { if n["nodes"][id].is_object() { n["nodes"][id]["version"] = x["version"].clone(); } } }
         let ok = |name: &str| allow.is_none_or(|a| a.is_empty() || gate::index_allowed(name, a).is_ok());
         let i: Value = i.as_array().into_iter().flatten().filter(|x| ok(x["index"].as_str().unwrap_or(""))).cloned().collect();
         let mut ex = None;

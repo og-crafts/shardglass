@@ -9,7 +9,7 @@ pub struct Running { task: JoinHandle<()>, port: u16 }
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 
 fn token(app: &App) -> Result<String, String> {
-    if let Some(t) = app.secrets.get("mcp-token") { return Ok(t); }
+    if let Ok(Some(t)) = app.secrets.get("mcp-token") { return Ok(t); }
     let t = random_hex(32); app.secrets.set("mcp-token", &t)?; Ok(t)
 }
 pub async fn info(app: &Arc<App>) -> Result<Value, String> {
@@ -79,7 +79,8 @@ async fn serve(mut s: TcpStream, app: Arc<App>, port: u16, token: Arc<String>) {
     let body = match got { Ok(b) => b, Err((st, m)) => { let b = if m.is_empty() { String::new() } else { json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32000, "message": m } }).to_string() }; return reply(&mut s, st, &b).await } };
     // a client that hangs up takes its pending change with it
     let mut probe = [0u8; 1];
-    let out = tokio::select! { o = handle(&app, &body) => o, _ = s.peek(&mut probe) => return };
+    let gone = async { match s.peek(&mut probe).await { Ok(n) if n > 0 => std::future::pending::<()>().await, _ => {} } };
+    let out = tokio::select! { o = handle(&app, &body) => o, _ = gone => return };
     match out { Some(v) => reply(&mut s, "200 OK", &v.to_string()).await, None => reply(&mut s, "202 Accepted", "").await }
 }
 

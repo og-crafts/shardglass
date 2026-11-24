@@ -46,7 +46,8 @@ pub struct Settings { pub mcp_on: bool, pub mcp_port: u16, pub connections: Vec<
 impl Default for Settings { fn default() -> Self { Self { mcp_on: false, mcp_port: 4380, connections: vec![], theme: "system".into() } } }
 
 pub trait Secrets: Send + Sync {
-    fn get(&self, k: &str) -> Option<String>;
+    /// Err: the keychain couldn’t be asked, which is not the same as having nothing.
+    fn get(&self, k: &str) -> Result<Option<String>, String>;
     /// Ok(false): kept for this session only.
     fn set(&self, k: &str, v: &str) -> Result<bool, String>;
     fn remove(&self, k: &str);
@@ -54,7 +55,7 @@ pub trait Secrets: Send + Sync {
 #[derive(Default)]
 pub struct MemorySecrets(Mutex<HashMap<String, String>>);
 impl Secrets for MemorySecrets {
-    fn get(&self, k: &str) -> Option<String> { self.0.lock().unwrap().get(k).cloned() }
+    fn get(&self, k: &str) -> Result<Option<String>, String> { Ok(self.0.lock().unwrap().get(k).cloned()) }
     fn set(&self, k: &str, v: &str) -> Result<bool, String> { self.0.lock().unwrap().insert(k.into(), v.into()); Ok(false) }
     fn remove(&self, k: &str) { self.0.lock().unwrap().remove(k); }
 }
@@ -72,13 +73,16 @@ impl Keychain {
         // written last: an interrupted save never reads as a whole value
         Self::entry(k)?.set_password(&parts.len().to_string())
     }
-    fn read(k: &str) -> Option<String> {
-        let n: usize = Self::entry(k).ok()?.get_password().ok()?.parse().ok()?;
-        (0..n).map(|i| Self::entry(&format!("{k}#{i}")).ok()?.get_password().ok()).collect()
+    fn read(k: &str) -> Result<Option<String>, String> {
+        let get = |k: &str| match Self::entry(k).and_then(|e| e.get_password()) { Ok(s) => Ok(Some(s)), Err(keyring::Error::NoEntry) => Ok(None), Err(_) => Err("The system keychain couldn’t be read.".to_string()) };
+        let Some(n) = get(k)?.and_then(|s| s.parse::<usize>().ok()) else { return Ok(None) };
+        let mut out = String::new();
+        for i in 0..n { match get(&format!("{k}#{i}"))? { Some(s) => out.push_str(&s), None => return Ok(None) } }
+        Ok(Some(out))
     }
 }
 impl Secrets for Keychain {
-    fn get(&self, k: &str) -> Option<String> { self.session.get(k).or_else(|| Self::read(k)) }
+    fn get(&self, k: &str) -> Result<Option<String>, String> { match self.session.get(k)? { Some(s) => Ok(Some(s)), None => Self::read(k) } }
     fn set(&self, k: &str, v: &str) -> Result<bool, String> {
         self.remove(k);
         match Self::write(k, v) { Ok(()) => Ok(true), Err(_) => { self.remove(k); self.session.set(k, v) } }
