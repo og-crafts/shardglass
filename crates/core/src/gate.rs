@@ -1,4 +1,6 @@
 //! What a request can do, judged by its endpoint. Anything not recognised is `Unknown` and AI never gets it.
+// One arm per endpoint reads better here than merged conditions, even when two arms give the same class.
+#![allow(clippy::if_same_then_else, clippy::match_like_matches_macro)]
 
 use serde::Serialize;
 

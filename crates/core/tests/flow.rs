@@ -111,7 +111,7 @@ fn base64_lite(s: &str) -> String { const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXY
     let c = a.call("ai.save", json!({"connection":{"id":"","name":"m","kind":"anthropic","baseUrl":m,"model":"x"},"key":"AIKEY"})).await.unwrap()["connection"]["id"].clone();
     let chat = a.call("ai.new", json!({"cluster":id,"connection":c})).await.unwrap()["chat"].clone();
     a.call("ai.send", json!({"chat":chat,"text":"hi"})).await.unwrap();
-    let s = ms.lock().unwrap(); assert_eq!(s.len(), 2); let v: Value = serde_json::from_str(&s[1].1).unwrap();
+    let s = ms.lock().unwrap().clone(); assert_eq!(s.len(), 2); let v: Value = serde_json::from_str(&s[1].1).unwrap();
     assert_eq!(v["messages"][1]["content"][0]["signature"], "SIG", "thinking goes back unchanged"); assert_eq!(v["messages"][2]["content"].as_array().unwrap().len(), 2);
     assert!(!s[1].1.contains("PLANT") && !s[1].1.contains("SECRETPW")); let mut got = String::new(); while let Ok(e) = ev.try_recv() { got += &e.to_string() } assert!(got.contains("\"query\"") && got.contains("Done"));
     // a model elsewhere needs consent for its host, and https

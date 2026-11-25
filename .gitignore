@@ -5,3 +5,4 @@ dist
 .tmp
 .build.log
 src-tauri/gen
+.desk

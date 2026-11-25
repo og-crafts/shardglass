@@ -1,0 +1,14 @@
+{
+  "releases": [
+    {
+      "version": "0.1.0",
+      "date": "unreleased",
+      "title": "The first version.",
+      "changes": [
+        "Several clusters side by side, with health and plain findings about what needs attention.",
+        "Search, edit, a console and index management, with a confirmation before anything that can’t be undone.",
+        "An assistant and MCP for AI apps, off until you turn them on; every change waits for your click."
+      ]
+    }
+  ]
+}
