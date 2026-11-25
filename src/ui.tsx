@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useModal } from '../kit/ui/Dialogs'
 import { call } from './lib/api'
 export const text = (e: unknown) => (e instanceof Error ? e.message : String(e))
 /** Loads on mount and when `key` changes; a late answer for an old key is dropped. */
@@ -13,9 +14,8 @@ export function useLoad<T>(key: string, f: () => Promise<T>) {
   return { ...s, reload: () => again((x) => x + 1) }
 }
 export function Dialog({ title, onClose, children, wide }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
-  const ref = useRef<HTMLDialogElement>(null)
-  useEffect(() => { ref.current?.showModal() }, [])
-  return <dialog ref={ref} className={wide ? 'wide' : ''} aria-label={title} onCancel={(e) => { e.preventDefault(); onClose() }}><h2>{title}</h2>{children}</dialog>
+  const ref = useModal()
+  return <dialog ref={ref} className={`sheet ${wide ? 'wide' : ''}`} aria-label={title} onCancel={(e) => { e.preventDefault(); onClose() }}><h2>{title}</h2>{children}</dialog>
 }
 export const Err = ({ children }: { children?: ReactNode }) => children ? <p className="err" role="alert">{children}</p> : null
 export const Env = ({ env }: { env: string }) => <span className={`env ${env}`}>{{ local: 'Local', dev: 'Dev', qa: 'QA', prod: 'Production' }[env]}</span>

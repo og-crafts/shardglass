@@ -1,0 +1,30 @@
+{
+  "name": "Shardglass",
+  "slug": "shardglass",
+  "identifier": "cloud.ogcrafts.shardglass",
+  "repo": "og-crafts/shardglass",
+  "site": "https://shardglass.ogcrafts.cloud",
+  "tagline": "Look after Elasticsearch and OpenSearch clusters",
+  "accent": {
+    "light": "#1d5bbf",
+    "dark": "#7fb0ff"
+  },
+  "private_repo": true,
+  "tokens": {
+    "light": {
+      "code-key": "#1d5bbf",
+      "code-str": "#147048",
+      "code-num": "#9a3d12"
+    },
+    "dark": {
+      "code-key": "#8fbaff",
+      "code-str": "#86d3ab",
+      "code-num": "#f2a883"
+    }
+  },
+  "textTokens": [
+    "code-key",
+    "code-str",
+    "code-num"
+  ]
+}

@@ -22,7 +22,7 @@ const S = process.env.OUT || __dirname
     const s = await tool('search', { index: 'orders', body: {} }); if (/Pune|Goa|example\.test/.test(s.content[0].text)) throw Error('values leaked')
     const w = tool('create_document', { index: 'orders', doc: { city: 'Agra' } }); await p.waitForSelector('text=MCP wants to make a change'); await shot('10-approve'); await p.click('text=Allow once'); const r = await w; if (r.isError) throw Error(r.content[0].text)
   })
-  await step('assistant needs a model', async () => { await p.selectOption('nav select', { index: 1 }); await p.click('nav >> text=Assistant'); await p.waitForSelector('text=Connect a model'); await shot('11-assistant') })
+  await step('assistant needs a model', async () => { await p.selectOption('header select', { index: 1 }); await p.click('header >> text=Assistant'); await p.waitForSelector('text=Connect a model'); await shot('11-assistant') })
   await step('activity', async () => { await p.click('nav >> text=Activity'); await p.waitForSelector('text=create_document') })
   await step('survives reload', async () => { await p.waitForTimeout(500); await p.reload(); await p.click('.card .name'); await p.click('nav >> text=Search'); await p.waitForSelector('.mid >> text=aggs') })
   await step('dark', async () => { await p.click('nav >> text=Settings'); await p.selectOption('label:has-text("Theme") >> select', 'dark'); await p.click('nav >> text=Overview'); await p.waitForSelector('text=Heap %'); await shot('12-dark') })

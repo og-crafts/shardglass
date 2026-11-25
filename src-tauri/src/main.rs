@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+use ogc_kit::commands as kit;
 use serde_json::Value;
 use shardglass_core::{store::Keychain, App};
 use std::sync::Arc;
@@ -19,17 +20,17 @@ async fn call(handle: tauri::AppHandle, app: tauri::State<'_, Arc<App>>, cmd: St
 }
 
 fn main() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|a, _, _| { if let Some(w) = a.get_webview_window("main") { let _ = w.unminimize(); let _ = w.set_focus(); } }))
+    ogc_kit::builder()
         .plugin(tauri_plugin_dialog::init())
         .setup(|a| {
+            ogc_kit::setup(a.handle())?;
             let app = App::new(a.path().app_data_dir()?, Arc::new(Keychain::default()));
             let (mut rx, h) = (app.events.subscribe(), a.handle().clone());
             tauri::async_runtime::spawn(async move { loop { match rx.recv().await { Ok(e) => { let _ = h.emit("app", e); } Err(e) if e.to_string().contains("lagged") => {} Err(_) => break } } });
             a.manage(app);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![call])
+        .invoke_handler(tauri::generate_handler![call, kit::open_url, kit::update_configured, kit::update_check, kit::update_install])
         .run(tauri::generate_context!())
         .expect("Shardglass couldn’t start");
 }
